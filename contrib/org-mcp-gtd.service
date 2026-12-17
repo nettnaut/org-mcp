@@ -1,0 +1,15 @@
+[Unit]
+Description=org-mcp loopback HTTP server (GTD profile for personal acp-mobile)
+After=default.target
+
+[Service]
+Type=simple
+Environment=ORG_MCP_PROFILE=gtd
+Environment=ORG_MCP_HTTP_TOKEN_FILE=%h/.config/org-mcp/http-token
+ExecStart=/usr/bin/python3 %h/code/org-mcp/org-mcp.py --http 127.0.0.1:8787
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

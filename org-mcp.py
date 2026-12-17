@@ -28,17 +28,25 @@ to read tools + inbox capture for exposure beyond the local machine.
 """
 
 import argparse
+import contextlib
 import copy
+import fcntl
 import hmac
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import gtd_read  # noqa: E402
+
 ORG_MCP_EL = os.path.join(HERE, "org-mcp.el")
 EMACS_TIMEOUT = 10
 TRANSCRIPTS_GLOB = "!agent-shell-transcripts/**"  # mirrors org-roam-file-exclude-regexp
@@ -46,17 +54,52 @@ TRANSCRIPTS_GLOB = "!agent-shell-transcripts/**"  # mirrors org-roam-file-exclud
 # Newest first; `initialize` echoes the client's version when it is listed here.
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
-# Tool profiles. "remote" is for any transport reachable from outside this
-# machine: read tools plus capture-to-inbox, nothing that edits existing notes.
+# Tool profiles.
+# - "remote": read tools plus capture-to-inbox, nothing that edits existing notes.
+# - "gtd": GTD agenda & Weekly Review backend (e.g. personal acp-mobile over loopback HTTP):
+#   fast filesystem GTD reads + serialized GTD write tools, with `refile` unconditionally refused.
 REMOTE_TOOLS = frozenset({"org_search", "org_search_content", "org_get_node",
                           "org_agenda", "org_backlinks", "org_capture_todo"})
-PROFILES = {"full": None, "remote": REMOTE_TOOLS}
+GTD_TOOLS = frozenset({
+    "org_gtd_queue", "org_gtd_stuck", "org_gtd_stats",
+    "org_get_node", "org_search",
+    "org_capture_todo", "org_update_todo", "org_edit_node_body",
+    "org_rename_heading", "org_ensure_todo_ids",
+})
+PROFILES = {"full": None, "remote": REMOTE_TOOLS, "gtd": GTD_TOOLS}
 PROFILE = os.environ.get("ORG_MCP_PROFILE", "full")
+
+WRITE_TOOLS = frozenset({
+    "org_create_node", "org_create_daily", "org_insert_link",
+    "org_capture_todo", "org_update_todo", "org_rename_heading",
+    "org_edit_node_body", "org_ensure_todo_ids",
+})
+WRITE_LOCK_PATH = (
+    os.environ.get("ORG_MCP_WRITE_LOCK")
+    or os.path.expanduser("~/.local/state/org-mcp/write.lock")
+)
+ALLOWED_GTD_STATES = frozenset({"NEXT", "TODO", "WAITING", "SOMEDAY", "DONE", "CANCELLED"})
+GTD_PROJECT_TARGET_RE = re.compile(r"^projects/[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.org$")
 
 # HTTP mode. Meant to sit behind an authenticating proxy on loopback; the
 # optional static bearer token is a second lock, not the primary auth.
 HTTP_PATH = "/mcp"
-HTTP_TOKEN = os.environ.get("ORG_MCP_HTTP_TOKEN") or None
+
+
+def _load_http_token():
+    tok = os.environ.get("ORG_MCP_HTTP_TOKEN")
+    if tok:
+        return tok
+    path = os.environ.get("ORG_MCP_HTTP_TOKEN_FILE")
+    if path:
+        try:
+            return Path(path).read_text(encoding="utf-8").strip() or None
+        except OSError as e:
+            sys.exit(f"org-mcp: cannot read ORG_MCP_HTTP_TOKEN_FILE {path!r}: {e}")
+    return None
+
+
+HTTP_TOKEN = _load_http_token()
 # Header that carries the token. Unset: "Authorization: Bearer <token>". Set
 # (e.g. X-Upstream-Key): the raw token in that header, for proxies that own
 # Authorization themselves (Pomerium in MCP mode).
@@ -140,6 +183,27 @@ def _org_mcp_eval(form):
         else:
             raise
     return json.loads(_unwrap_elisp_string(out))
+
+
+@contextlib.contextmanager
+def write_lock():
+    """Serialize org-mode mutations across all org-mcp processes (stdio and HTTP).
+
+    Emacs runs org-roam DB sync subprocesses inside write hooks; overlapping
+    emacsclient write calls from parallel agents or acp-mobile can land under
+    the wrong heading. An exclusive flock keeps every write strictly sequential.
+    """
+    lock_path = Path(WRITE_LOCK_PATH)
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def dispatch(tool, args):
@@ -313,10 +377,26 @@ TOOLS = [
                     "per-file detail, and any skipped (out-of-root) files.",
      "inputSchema": _obj({"files": _STRS,
                           "dry_run": {"type": "boolean", "default": False}}, [])},
+    {"name": "org_gtd_queue",
+     "description": "Read-only GTD queue and board snapshot parsed directly from org agenda "
+                    "files (no Emacs call). Returns ranked items, bucket counts, missing-ID "
+                    "count, stuck projects, and git sync age. `mode` is one of: all (default), "
+                    "triage, today, inbox, stale, deadlines, waiting, decide, next, backlog, "
+                    "someday, handoff, project.",
+     "inputSchema": _obj({"mode": {**_STR, "default": "all"},
+                          "filter": _STR,
+                          "body_max": {**_INT, "default": 2500}}, [])},
+    {"name": "org_gtd_stuck",
+     "description": "Read-only list of active project files under projects/*.org that have "
+                    "open TODOs and no NEXT action (excluding :hold: projects).",
+     "inputSchema": _obj({}, [])},
+    {"name": "org_gtd_stats",
+     "description": "Read-only GTD agenda summary counts by bucket and file.",
+     "inputSchema": _obj({}, [])},
 ]
 
 # Tools served by Python directly (not a 1:1 elisp dispatch).
-_LOCAL = {"org_search_content"}
+_LOCAL = {"org_search_content", "org_gtd_queue", "org_gtd_stuck", "org_gtd_stats"}
 
 
 class ToolNotAvailable(Exception):
@@ -339,12 +419,50 @@ def _inbox_only(tool):
     return t
 
 
+def _no_refile(tool):
+    t = copy.deepcopy(tool)
+    t["inputSchema"]["properties"].pop("refile", None)
+    return t
+
+
 def visible_tools():
     allowed = PROFILES[PROFILE]
     if allowed is None:
         return TOOLS
-    return [_inbox_only(t) if t["name"] == "org_capture_todo" else t
-            for t in TOOLS if t["name"] in allowed]
+    out = []
+    for t in TOOLS:
+        if t["name"] not in allowed:
+            continue
+        if PROFILE == "remote" and t["name"] == "org_capture_todo":
+            out.append(_inbox_only(t))
+        elif PROFILE == "gtd" and t["name"] == "org_update_todo":
+            out.append(_no_refile(t))
+        else:
+            out.append(t)
+    return out
+
+
+def _notes_dir():
+    return gtd_read.default_notes_dir()
+
+
+def _validate_gtd_args(name, args):
+    if name == "org_capture_todo":
+        target = args.get("target") or "inbox"
+        if target != "inbox" and not GTD_PROJECT_TARGET_RE.match(target):
+            raise ValueError("gtd profile only captures to 'inbox' or 'projects/<name>.org'")
+        return {**args, "target": target}
+    if name == "org_update_todo":
+        if args.get("refile"):
+            raise ValueError("refile is disabled in the gtd profile")
+        state = args.get("state")
+        if state:
+            if state not in ALLOWED_GTD_STATES:
+                raise ValueError(f"invalid state {state!r}")
+            if state in ("WAITING", "CANCELLED") and not (args.get("note") or "").strip():
+                raise ValueError(f"state {state} requires a non-empty note")
+        return {k: v for k, v in args.items() if k != "refile"}
+    return args
 
 
 def call_tool(name, args):
@@ -352,14 +470,30 @@ def call_tool(name, args):
     if allowed is not None:
         if name not in allowed:
             raise ToolNotAvailable(f"Unknown tool: {name}")
-        if name == "org_capture_todo":
+        if PROFILE == "remote" and name == "org_capture_todo":
             if args.get("target", "inbox") != "inbox":
                 raise ValueError("this server only captures to the inbox")
             args = {**args, "target": "inbox"}
+        elif PROFILE == "gtd":
+            args = _validate_gtd_args(name, args)
     if name == "org_search_content":
         return search_content(
             args["query"], args.get("tags"),
             args.get("max_results", 20), args.get("context_lines", 2))
+    if name == "org_gtd_queue":
+        return gtd_read.queue_payload(
+            _notes_dir(),
+            mode=args.get("mode") or "all",
+            flt=args.get("filter") or None,
+            body_max=int(args.get("body_max", 2500)),
+        )
+    if name == "org_gtd_stuck":
+        return {"stuck_projects": gtd_read.stuck_projects(_notes_dir())}
+    if name == "org_gtd_stats":
+        return gtd_read.stats_payload(_notes_dir())
+    if name in WRITE_TOOLS:
+        with write_lock():
+            return dispatch(name, args)
     return dispatch(name, args)
 
 
