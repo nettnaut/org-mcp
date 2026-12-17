@@ -155,6 +155,45 @@
               :object-type 'alist)))
     (should (string-match-p "single line" (alist-get 'error out)))))
 
+(defmacro org-mcp-tests--with-todo (&rest body)
+  "Run BODY at the first heading of a temp Org buffer using Kjetil's keywords."
+  `(with-temp-buffer
+     (let ((org-todo-keywords
+            '((sequence "NEXT(n)" "TODO(t)" "WAITING(w@/!)" "SOMEDAY(s)"
+                        "|" "DONE(d!)" "CANCELLED(c@)")))
+           (org-log-into-drawer t)
+           (org-log-done 'time)
+           (post-command-hook nil))
+       (insert "* TODO Item\n:PROPERTIES:\n:ID:       t-1\n:END:\nBody.\n")
+       (org-mode)
+       (goto-char (point-min))
+       ,@body)))
+
+(ert-deftest org-mcp-set-state-never-queues-a-note-prompt ()
+  ;; WAITING(w@) would otherwise leave `org-add-log-note' on post-command-hook,
+  ;; which pops a note buffer at the user's next keystroke in the live Emacs.
+  (org-mcp-tests--with-todo
+   (org-mcp--set-state "WAITING" "Julia: signed SOW")
+   (should-not (memq 'org-add-log-note post-command-hook))
+   (should (equal "WAITING" (org-get-todo-state)))
+   (should (string-match-p
+            "- State \"WAITING\" +from \"TODO\" +\\[[0-9-]+ [^]]+\\] \\\\\\\\\n +Julia: signed SOW"
+            (buffer-string)))))
+
+(ert-deftest org-mcp-set-state-done-keeps-closed-timestamp ()
+  ;; Inhibiting Org's logging must not lose CLOSED (archive sweeps rely on it).
+  (org-mcp-tests--with-todo
+   (org-mcp--set-state "DONE")
+   (should (equal "DONE" (org-get-todo-state)))
+   (should (string-match-p "^CLOSED: \\[" (buffer-string)))
+   (should (string-match-p ":LOGBOOK:\n- State \"DONE\" +from \"TODO\"" (buffer-string)))
+   (should-not (memq 'org-add-log-note post-command-hook))))
+
+(ert-deftest org-mcp-set-state-same-state-logs-nothing ()
+  (org-mcp-tests--with-todo
+   (org-mcp--set-state "TODO")
+   (should-not (string-match-p ":LOGBOOK:" (buffer-string)))))
+
 (ert-deftest org-mcp-dispatch-search-returns-json-array ()
   ;; Empty query matches everything; result must be valid JSON (a vector).
   (let ((out (json-parse-string

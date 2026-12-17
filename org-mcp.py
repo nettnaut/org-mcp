@@ -278,9 +278,12 @@ TOOLS = [
     {"name": "org_update_todo",
      "description": "Modify an existing TODO heading (located by org id). Any of: change "
                     "`state` (NEXT/TODO/WAITING/SOMEDAY/DONE/CANCELLED), set `schedule` / "
-                    "`deadline` (org date string), or `refile` to a target file.",
+                    "`deadline` (org date string), or `refile` to a target file. "
+                    "`note` (with `state`) is logged with the state change in the "
+                    "LOGBOOK, e.g. who a WAITING is for or why it was CANCELLED. "
+                    "Never prompts in Emacs.",
      "inputSchema": _obj({"id": _STR, "state": _STR, "schedule": _STR,
-                          "deadline": _STR, "refile": _STR}, ["id"])},
+                          "deadline": _STR, "refile": _STR, "note": _STR}, ["id"])},
     {"name": "org_rename_heading",
      "description": "Rename an existing heading (located by org id): replace only its "
                     "`title` text, keeping the TODO keyword, tags, planning lines, "

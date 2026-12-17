@@ -377,15 +377,44 @@ is inserted as its last child; otherwise it is appended at end of file."
     (list (cons "file" file) (cons "id" id)
           (cons "text" text) (cons "state" "TODO"))))
 
-(defun org-mcp--update-todo (id state schedule deadline refile)
-  "Modify the TODO entry identified by ID."
+(defun org-mcp--set-state (state &optional note)
+  "Set the TODO keyword at point to STATE without any interactive prompt.
+A keyword with `@' (e.g. WAITING(w@/!), CANCELLED(c@)) makes `org-todo'
+queue `org-add-log-note' on `post-command-hook'; over emacsclient that
+hook only fires at the user's next keystroke, popping a note buffer in
+their live Emacs.  So Org's logging is inhibited here, and the CLOSED
+timestamp (done states) and the LOGBOOK state line are written directly,
+in Org's own format, with NOTE as the line's text when given."
+  (let ((from (org-get-todo-state)))
+    (let ((org-inhibit-logging t))
+      (org-todo state))
+    (when (member state org-done-keywords)
+      (org-add-planning-info 'closed (org-current-effective-time)))
+    (unless (equal from state)
+      (save-excursion
+        (goto-char (org-log-beginning t))
+        (insert (format "- State %-12s from %-12s %s%s\n"
+                        (format "\"%s\"" state)
+                        (format "\"%s\"" (or from ""))
+                        (format-time-string (org-time-stamp-format t t))
+                        (if (and (stringp note) (> (length (string-trim note)) 0))
+                            (concat " \\\\\n  "
+                                    (replace-regexp-in-string
+                                     "\n" "\n  " (string-trim note)))
+                          "")))))))
+
+(defun org-mcp--update-todo (id state schedule deadline refile &optional note)
+  "Modify the TODO entry identified by ID.
+NOTE, when given with STATE, is logged with the state change (who/what
+a WAITING is for, why an item is CANCELLED).  Nothing here ever prompts."
   (let ((m (org-id-find id t)))
     (unless m (error "id not found: %s" id))
     (org-with-point-at m
       (org-mcp--confine-write (buffer-file-name))
-      (when state (org-todo state))
-      (when schedule (org-schedule nil schedule))
-      (when deadline (org-deadline nil deadline))
+      (when state (org-mcp--set-state state note))
+      (let ((org-inhibit-logging t))   ; no reschedule/redeadline note prompts
+        (when schedule (org-schedule nil schedule))
+        (when deadline (org-deadline nil deadline)))
       (when refile
         (org-refile nil nil (list nil (org-mcp--target-file refile) nil nil)))
       (save-buffer))
@@ -567,7 +596,8 @@ returned as {\"error\": ...} so emacsclient never blocks or leaks a trace."
                                        (funcall a "state")
                                        (funcall a "schedule")
                                        (funcall a "deadline")
-                                       (funcall a "refile")))
+                                       (funcall a "refile")
+                                       (funcall a "note")))
                 ("org_rename_heading"
                  (org-mcp--rename-heading (funcall a "id")
                                           (funcall a "title")))
