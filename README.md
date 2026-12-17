@@ -29,7 +29,7 @@ sequence.
 | `org_insert_link` | insert an `[[id:]]` link inside an existing node |
 | `org_agenda` | run a **custom agenda command** by key (`g`, `j`, `R`, …) |
 | `org_capture_todo` | create a TODO (returns its id) |
-| `org_update_todo` | change state / schedule / deadline / refile a TODO by id |
+| `org_update_todo` | change state / schedule / deadline / refile a TODO by id; optional `note` is logged with the state change (never prompts, even for `@` keywords) |
 | `org_rename_heading` | rename a heading by id, keeping keyword, tags, planning and body |
 | `org_edit_node_body` | append to (or replace) the **body text** of a heading by id; for notes/context (heading + meta-data untouched) |
 | `org_ensure_todo_ids` | backfill `:ID:`s onto TODO headings (default `org-agenda-files`) so the by-id tools work; `dry_run` to just count |

@@ -8,7 +8,10 @@ on:
 jobs:
   boundary-tests:
     name: Boundary tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which has no Python 3.9 build for
+    # setup-python. 3.9 stays in the matrix because macOS ships 3.9 as
+    # /usr/bin/python3 (the iMac runs the server).
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
