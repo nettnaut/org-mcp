@@ -24,10 +24,11 @@ HEAD_RE = re.compile(
     r"^(\*+)\s+(?:(%s)\s+)?(?:\[#([A-Z])\]\s+)?(.*?)(?:\s+(:[\w@#%%:]+:))?\s*$" % "|".join(ALL_KW)
 )
 PLAN_RE = {k: re.compile(k + r":\s*<(\d{4}-\d{2}-\d{2})([^>]*)>") for k in ("SCHEDULED", "DEADLINE")}
+CLOSED_RE = re.compile(r"CLOSED:\s*\[(\d{4}-\d{2}-\d{2})(?:\s+[A-Za-z]{2,3})?(?:\s+(\d{2}:\d{2}))?[^\]]*\]")
 HEADING_START = re.compile(r"^\*+\s")
 PROP_RE = re.compile(r"^\s*:([A-Za-z_]+):\s*(.*?)\s*$")
 DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
-STATE_LOG_RE = re.compile(r'- State "(\w+)"\s+from "?\w*"?\s+\[(\d{4}-\d{2}-\d{2})')
+STATE_LOG_RE = re.compile(r'- State "(\w+)"\s+from "?\w*"?\s+\[(\d{4}-\d{2}-\d{2})(?:\s+[A-Za-z]{2,3})?(?:\s+(\d{2}:\d{2}))?')
 PR_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 FILETAGS_RE = re.compile(r"^#\+filetags:\s*(.*)$", re.I | re.M)
 HANDOFF_RE = re.compile(r"^\s*Handoff:\s*(.+)$", re.M)
@@ -45,6 +46,7 @@ BUCKETS = {
     "someday": (9, "Someday / maybe"),
     "handoff": (10, "Handed off to a repo backlog"),
     "future": (11, "Scheduled for later (deferred)"),
+    "done": (12, "Done (unarchived)"),
 }
 
 MODE_BUCKETS = {
@@ -92,6 +94,8 @@ def agenda_files(notes: Path) -> list[Path]:
 
 def bucket_of(it: dict, sched: dt.date | None, dead: dt.date | None, today: dt.date) -> str:
     tags, st = it["tags"], it["state"]
+    if st == "DONE":
+        return "done"
     if it.get("handoff") and st == "SOMEDAY":
         return "handoff"
     if dead and dead <= today + dt.timedelta(days=7):
@@ -141,11 +145,19 @@ def build_item(
 ) -> dict:
     props: dict[str, str] = {}
     sched = dead = repeat = None
+    closed: dt.date | None = None
+    closed_at: str | None = None
     text_lines: list[str] = []
     logbook: list[str] = []
     in_drawer: str | None = None
     for ln in body_lines:
         s = ln.strip()
+        cm = CLOSED_RE.search(ln)
+        if cm:
+            cd = parse_date(cm.group(1))
+            if cd:
+                closed = cd
+                closed_at = f"{cm.group(1)} {cm.group(2)}" if cm.group(2) else cm.group(1)
         for k, rx in PLAN_RE.items():
             pm = rx.search(ln)
             if pm:
@@ -195,6 +207,11 @@ def build_item(
             d = parse_date(lm.group(2))
             if d and (state_since is None or d > state_since):
                 state_since = d
+            if kw == "DONE" and closed is None and d:
+                ts = f"{lm.group(2)} {lm.group(3)}" if lm.group(3) else lm.group(2)
+                if closed_at is None or ts > closed_at:
+                    closed = d
+                    closed_at = ts
 
     rel = str(path.relative_to(notes))
     hm = HANDOFF_RE.search(body)
@@ -217,6 +234,8 @@ def build_item(
         "outline": parent_path,
         "scheduled": sched.isoformat() if sched else None,
         "deadline": dead.isoformat() if dead else None,
+        "closed": closed.isoformat() if closed else None,
+        "closed_at": closed_at,
         "repeat": repeat,
         "created": created.isoformat() if created else None,
         "age_days": (today - created).days if created else None,
@@ -233,7 +252,13 @@ def build_item(
     return item
 
 
-def parse_file(notes: Path, path: Path, today: dt.date) -> list[dict]:
+def parse_file(
+    notes: Path,
+    path: Path,
+    today: dt.date,
+    *,
+    states: tuple[str, ...] = OPEN,
+) -> list[dict]:
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -268,7 +293,7 @@ def parse_file(notes: Path, path: Path, today: dt.date) -> list[dict]:
         while j < n and not HEADING_START.match(lines[j]):
             j += 1
         body_lines = lines[i + 1 : j]
-        if kw in OPEN and not archived:
+        if kw in states and not archived:
             out.append(
                 build_item(
                     notes, path, i + 1, kw, prio, title, tags,
@@ -285,6 +310,15 @@ def collect(notes: Path, today: dt.date | None = None) -> list[dict]:
     for f in agenda_files(notes):
         items.extend(parse_file(notes, f, today))
     items.sort(key=lambda x: x["sort"])
+    return items
+
+
+def collect_done(notes: Path, today: dt.date | None = None) -> list[dict]:
+    today = today or dt.date.today()
+    items: list[dict] = []
+    for f in agenda_files(notes):
+        items.extend(parse_file(notes, f, today, states=("DONE",)))
+    items.sort(key=lambda x: (x.get("closed_at") or "", x["rel"], x["line"]), reverse=True)
     return items
 
 
@@ -395,6 +429,7 @@ def queue_payload(
     cards_dir = cards_dir if cards_dir is not None else default_cards_dir()
     today = today or dt.date.today()
     all_items = collect(notes, today)
+    done_items = collect_done(notes, today)
     sel = select(all_items, mode, flt)
     stuck = stuck_projects(notes, today)
     return {
@@ -402,10 +437,12 @@ def queue_payload(
         "today": today.isoformat(),
         "count": len(sel),
         "open_total": len(all_items),
+        "done_count": len(done_items),
         "by_bucket": counts(all_items),
         "missing_id": sum(1 for i in all_items if not i["id"]),
         "sync_age_seconds": sync_age_seconds(notes),
         "items": [detail(i, body_max=body_max, cards_dir=cards_dir) for i in sel],
+        "done_items": [detail(i, body_max=body_max) for i in done_items],
         "stuck_projects": stuck,
     }
 
@@ -414,6 +451,7 @@ def stats_payload(notes: Path | None = None, *, today: dt.date | None = None) ->
     notes = notes or default_notes_dir()
     today = today or dt.date.today()
     items = collect(notes, today)
+    done_items = collect_done(notes, today)
     by_file: dict[str, int] = {}
     for i in items:
         by_file[i["rel"]] = by_file.get(i["rel"], 0) + 1
@@ -422,6 +460,7 @@ def stats_payload(notes: Path | None = None, *, today: dt.date | None = None) ->
     return {
         "today": today.isoformat(),
         "open_total": len(items),
+        "done_count": len(done_items),
         "by_bucket": c,
         "by_bucket_label": {BUCKETS[b][1]: n for b, n in c.items()},
         "by_file": dict(sorted(by_file.items(), key=lambda kv: -kv[1])),
