@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -61,9 +62,79 @@ MODE_BUCKETS = {
     "backlog": {"backlog"},
     "someday": {"someday"},
     "handoff": {"handoff"},
+    # `all` also hides deferred TODO/NEXT items (see select()); `future` lists them
     "all": set(BUCKETS),
+    "future": set(BUCKETS),
     "project": set(BUCKETS) - {"future"},
 }
+
+# Deferred items follow Emacs's own org-agenda settings, so the acp-mobile
+# board hides what C-c a t hides: org-agenda-todo-ignore-scheduled,
+# org-agenda-todo-ignore-deadlines and org-deadline-warning-days, read live
+# via emacsclient. Defaults = what Emacs.org sets. GTD_AGENDA_IGNORE=
+# "<sched> <deadlines> <warn-days>" overrides (tests).
+AGENDA_DEFAULT = ("future", "far", 14)
+AGENDA_TTL = 300  # seconds; the HTTP server is long-running
+_AGENDA_EVAL = ('(format "%S %S %S" org-agenda-todo-ignore-scheduled '
+                'org-agenda-todo-ignore-deadlines org-deadline-warning-days)')
+_agenda_cache: tuple[float, tuple] | None = None
+
+
+def _parse_ignore(text: str) -> tuple | None:
+    parts = text.strip().strip('"').split()
+    if len(parts) != 3:
+        return None
+    vals: list = []
+    for p in parts:
+        try:
+            vals.append(int(p))
+        except ValueError:
+            vals.append(p.lstrip("'"))
+    return tuple(vals) if isinstance(vals[2], int) else None
+
+
+def agenda_ignore() -> tuple:
+    """(ignore-scheduled, ignore-deadlines, deadline-warning-days) as Emacs has them."""
+    global _agenda_cache
+    override = os.environ.get("GTD_AGENDA_IGNORE")
+    if override is not None:
+        return _parse_ignore(override) or AGENDA_DEFAULT
+    now = time.monotonic()
+    if _agenda_cache and now - _agenda_cache[0] < AGENDA_TTL:
+        return _agenda_cache[1]
+    try:
+        res = subprocess.run(["emacsclient", "--eval", _AGENDA_EVAL],
+                             capture_output=True, text=True, timeout=5)
+        got = _parse_ignore(res.stdout) if res.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        got = None
+    _agenda_cache = (now, got or AGENDA_DEFAULT)
+    return _agenda_cache[1]
+
+
+def _ignored_ahead(d: dt.date | None, rule, warn: int, today: dt.date) -> bool:
+    """True if org's ignore RULE hides date D because it lies ahead. Only the
+    'later' side is mirrored; past/near rules never hide anything here."""
+    if d is None:
+        return False
+    days = (d - today).days
+    if rule == "far":
+        return days > warn
+    if isinstance(rule, int):
+        return rule > 0 and days >= rule
+    if rule in ("future", "all", "t"):
+        return days > 0
+    return False  # nil, past, near
+
+
+def deferred(sched: dt.date | None, dead: dt.date | None, today: dt.date) -> bool:
+    """Hidden until relevant, the way C-c a t hides it. Scheduled-in-the-future
+    is always deferred (the behaviour before the Emacs settings existed), so an
+    Emacs without them never makes the board show more."""
+    if sched and sched > today:
+        return True
+    s_rule, d_rule, warn = agenda_ignore()
+    return _ignored_ahead(sched, s_rule, warn, today) or _ignored_ahead(dead, d_rule, warn, today)
 
 
 def default_notes_dir() -> Path:
@@ -104,7 +175,7 @@ def bucket_of(it: dict, sched: dt.date | None, dead: dt.date | None, today: dt.d
         return "someday"
     if sched and sched < today:
         return "stale"
-    if sched and sched > today:
+    if it.get("deferred"):
         return "future"
     if st == "WAITING":
         since = parse_date(it["state_since"]) or parse_date(it["created"])
@@ -245,6 +316,8 @@ def build_item(
         "body": body,
         "body_chars": len(body),
         "handoff": hm.group(1).strip() if hm else None,
+        # scheduled ahead or a far deadline: hidden from C-c a t until relevant
+        "deferred": kw != "DONE" and not (sched and sched <= today) and deferred(sched, dead, today),
     }
     item["bucket"] = bucket_of(item, sched, dead, today)
     item["bucket_label"] = BUCKETS[item["bucket"]][1]
@@ -326,6 +399,12 @@ def select(items: list[dict], mode: str, flt: str | None = None) -> list[dict]:
     if mode not in MODE_BUCKETS:
         raise ValueError(f"unknown mode {mode!r}; use one of: {', '.join(MODE_BUCKETS)}")
     out = [i for i in items if i["bucket"] in MODE_BUCKETS[mode]]
+    if mode == "all":
+        # like C-c a t: deferred TODO/NEXT wait for their date; WAITING and
+        # SOMEDAY stay complete, like the Waiting For and Someday views
+        out = [i for i in out if not (i.get("deferred") and i["state"] in ("TODO", "NEXT"))]
+    elif mode == "future":
+        out = [i for i in out if i.get("deferred")]
     if mode == "inbox":
         out = [i for i in out if i["rel"] == "inbox.org" or "inbox" in i["own_tags"]]
     if flt:
