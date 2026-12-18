@@ -157,6 +157,38 @@ class GtdReadTests(unittest.TestCase):
         st = gtd_read.stats_payload(self.notes, today=TODAY)
         self.assertEqual(st["stuck_count"], 1)
         self.assertGreaterEqual(st["triage_queue"], 6)
+        self.assertEqual(st["done_count"], 1)
+
+    def test_done_items_unarchived_only_and_sorted_newest_first(self):
+        (self.notes / "agenda.org").write_text(
+            (self.notes / "agenda.org").read_text(encoding="utf-8")
+            + "\n* DONE Older finished task\n"
+            "CLOSED: [2026-12-16 Wed 10:00]\n"
+            ":PROPERTIES:\n:ID: 11111111-1111-4111-8111-000000000010\n:END:\n"
+            "\n* DONE Newer finished task\n"
+            "CLOSED: [2026-12-18 Fri 09:30]\n"
+            ":PROPERTIES:\n:ID: 11111111-1111-4111-8111-000000000011\n:END:\n"
+            "\n* DONE Archived tag task :ARCHIVE:\n"
+            "CLOSED: [2026-12-18 Fri 09:45]\n"
+            "\n* Archive\n"
+            "** DONE Under archive heading\n"
+            "CLOSED: [2026-12-18 Fri 09:50]\n",
+            encoding="utf-8",
+        )
+        q = gtd_read.queue_payload(self.notes, mode="all", today=TODAY, cards_dir=self.cards)
+        done_titles = [i["title"] for i in q["done_items"]]
+        self.assertEqual(
+            done_titles,
+            ["Newer finished task", "Older finished task", "Already finished"],
+        )
+        self.assertEqual(q["done_count"], 3)
+        self.assertEqual(q["done_items"][0]["closed"], "2026-12-18")
+        self.assertEqual(q["done_items"][0]["closed_at"], "2026-12-18 09:30")
+        self.assertEqual(q["done_items"][0]["bucket"], "done")
+        # Open items remain untouched
+        open_titles = {i["title"] for i in q["items"]}
+        self.assertNotIn("Newer finished task", open_titles)
+        self.assertNotIn("Archived tag task", open_titles)
 
 
 class GtdProfileTests(unittest.TestCase):
