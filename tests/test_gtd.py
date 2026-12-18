@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+os.environ["GTD_AGENDA_IGNORE"] = "future far 14"  # never ask a live Emacs
 import gtd_read  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("orgmcp", ROOT / "org-mcp.py")
@@ -57,6 +58,71 @@ class Profile:
 
     def __exit__(self, *exc):
         orgmcp.PROFILE = self._orig
+
+
+class DeferredTests(unittest.TestCase):
+    """`all` (the acp-mobile board) hides what C-c a t hides."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.notes = Path(self.tmp.name) / "Notes"
+        self.notes.mkdir()
+        (self.notes / "agenda.org").write_text(
+            "* TODO Plain\n"
+            "* TODO Sched next year\nSCHEDULED: <2027-11-06 Sat>\n"
+            "* NEXT Sched tomorrow\nSCHEDULED: <2026-12-19 Sat>\n"
+            "* NEXT Sched today\nSCHEDULED: <2026-12-18 Fri>\n"
+            "* NEXT Today with far deadline\nSCHEDULED: <2026-12-18 Fri> DEADLINE: <2027-02-15 Mon>\n"
+            "* NEXT Far deadline only\nDEADLINE: <2027-02-15 Mon +1m>\n"
+            "* TODO Deadline in 10 days\nDEADLINE: <2026-12-28 Mon>\n"
+            "* TODO Deadline in 3 days\nDEADLINE: <2026-12-21 Mon>\n"
+            "* WAITING Follow-up Monday\nSCHEDULED: <2026-12-21 Mon>\n"
+            "* SOMEDAY Someday later\nSCHEDULED: <2027-06-01 Tue>\n",
+            encoding="utf-8",
+        )
+        self._env = os.environ.get("GTD_AGENDA_IGNORE")
+
+    def tearDown(self):
+        os.environ["GTD_AGENDA_IGNORE"] = self._env
+        self.tmp.cleanup()
+
+    def titles(self, mode):
+        q = gtd_read.queue_payload(self.notes, mode=mode, today=TODAY, cards_dir=Path(self.tmp.name))
+        return {i["title"] for i in q["items"]}
+
+    def test_all_hides_deferred_todo_next(self):
+        got = self.titles("all")
+        for t in ("Sched next year", "Sched tomorrow", "Far deadline only"):
+            self.assertNotIn(t, got)
+        for t in ("Plain", "Sched today", "Today with far deadline",
+                  "Deadline in 10 days", "Deadline in 3 days"):
+            self.assertIn(t, got)
+
+    def test_all_keeps_waiting_and_someday(self):
+        got = self.titles("all")
+        self.assertIn("Follow-up Monday", got)
+        self.assertIn("Someday later", got)
+
+    def test_future_mode(self):
+        self.assertEqual(self.titles("future"), {
+            "Sched next year", "Sched tomorrow", "Far deadline only",
+            "Follow-up Monday", "Someday later"})
+
+    def test_far_deadline_bucket(self):
+        q = gtd_read.queue_payload(self.notes, mode="future", today=TODAY, cards_dir=Path(self.tmp.name))
+        by = {i["title"]: i for i in q["items"]}
+        self.assertEqual(by["Far deadline only"]["bucket"], "future")
+        self.assertTrue(by["Far deadline only"]["deferred"])
+
+    def test_warning_days_follow_emacs(self):
+        os.environ["GTD_AGENDA_IGNORE"] = "future far 7"
+        self.assertNotIn("Deadline in 10 days", self.titles("all"))
+
+    def test_emacs_without_settings_keeps_scheduled_floor(self):
+        os.environ["GTD_AGENDA_IGNORE"] = "nil nil 14"
+        got = self.titles("all")
+        self.assertNotIn("Sched next year", got)
+        self.assertIn("Far deadline only", got)
 
 
 class GtdReadTests(unittest.TestCase):

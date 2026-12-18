@@ -379,8 +379,11 @@ TOOLS = [
                           "dry_run": {"type": "boolean", "default": False}}, [])},
     {"name": "org_gtd_queue",
      "description": "Read-only GTD queue and board snapshot parsed directly from org agenda "
-                    "files (no Emacs call). Returns ranked items, bucket counts, missing-ID "
-                    "count, stuck projects, and git sync age. `mode` is one of: all (default), "
+                    "files (one emacsclient read of the org-agenda ignore settings, cached). "
+                    "Returns ranked items, bucket counts, missing-ID "
+                    "count, stuck projects, and git sync age. `mode` is one of: all (default; "
+                    "hides deferred TODO/NEXT like C-c a t: scheduled ahead or a deadline "
+                    "beyond org-deadline-warning-days), future (only deferred items), "
                     "triage, today, inbox, stale, deadlines, waiting, decide, next, backlog, "
                     "someday, handoff, project.",
      "inputSchema": _obj({"mode": {**_STR, "default": "all"},
